@@ -6,10 +6,14 @@ package com.example.telemetry.adas
 import android.Manifest
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -79,38 +83,59 @@ fun AdasScreen(carParameters: CarParameters) {
     }
 }
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun CameraContent(carParameters: CarParameters) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    
+
     var adasFrame by remember { mutableStateOf<AdasFrame?>(null) }
-    
+
     val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
     val previewView = remember { PreviewView(context).apply {
         scaleType = PreviewView.ScaleType.FILL_CENTER
     }}
 
-    LaunchedEffect(lifecycleOwner, carParameters) {
+    // Single shared analyzer + executor for the whole composable lifetime so that editing ADAS
+    // parameters no longer leaks a thread pool, the detector or the tone generator.
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    // The analyzer runs on a background executor, so the Compose state must be updated on the main
+    // thread for the overlay to actually recompose.
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val adasAnalyzer = remember {
+        AdasAnalyzer(
+            context = context.applicationContext,
+            maxWorkloadDistance = carParameters.adasMaxWorkloadDistance,
+            audioEnabled = carParameters.adasAudioEnabled
+        ) { frame ->
+            mainHandler.post { adasFrame = frame }
+        }
+    }
+
+    // Keep detection parameters in sync without rebinding the camera.
+    LaunchedEffect(carParameters) {
+        adasAnalyzer.maxWorkloadDistance = carParameters.adasMaxWorkloadDistance
+        adasAnalyzer.audioEnabled = carParameters.adasAudioEnabled
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            adasAnalyzer.release()
+            analysisExecutor.shutdown()
+        }
+    }
+
+    LaunchedEffect(lifecycleOwner) {
         val cameraProvider = cameraProviderFuture.get()
         val preview = Preview.Builder().build()
         val selector = CameraSelector.DEFAULT_BACK_CAMERA
-        
+
         val analyzer = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
             .build()
-            
-        val adasAnalyzer = AdasAnalyzer(
-                warningDistanceThreshold = carParameters.adasWarningDistanceThreshold,
-                warningSpeedThreshold = carParameters.adasWarningSpeedThreshold,
-                maxWorkloadDistance = carParameters.adasMaxWorkloadDistance,
-                audioEnabled = carParameters.adasAudioEnabled
-            ) { frame ->
-                adasFrame = frame
-            }
 
-        analyzer.setAnalyzer(Executors.newSingleThreadExecutor(), adasAnalyzer)
+        analyzer.setAnalyzer(analysisExecutor, adasAnalyzer)
 
         try {
             cameraProvider.unbindAll()
@@ -120,16 +145,16 @@ fun CameraContent(carParameters: CarParameters) {
                 preview,
                 analyzer
             )
-            
+
             // Query Intrinsics
             val camera2Info = Camera2CameraInfo.from(camera.cameraInfo)
             val focalLengths = camera2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             val sensorSize = camera2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            
+
             if (focalLengths != null && focalLengths.isNotEmpty() && sensorSize != null) {
                 adasAnalyzer.setCameraIntrinsics(focalLengths[0], sensorSize)
             }
-            
+
             preview.setSurfaceProvider(previewView.surfaceProvider)
         } catch (e: Exception) {
             Log.e("AdasScreen", "Use case binding failed", e)
@@ -174,42 +199,51 @@ fun CameraContent(carParameters: CarParameters) {
                 
                 val color = when {
                     obj.isDangerous -> Color.Red
+                    obj.objectType == "Object" -> Color.Yellow
                     obj.timeToCollision < 5.0 -> Color(0xFFFF8800) // Orange
                     else -> Color.Green
                 }
-                
+
                 // Draw Box
                 drawRect(
                     color = color,
                     topLeft = Offset(left, top),
                     size = Size(right - left, bottom - top),
-                    style = Stroke(width = 6f)
+                    style = Stroke(width = 8f)
                 )
-                
-                // Info Text
-                val distText = "%.1f m".format(obj.distanceMeters)
-                val speedText = "%.0f km/h".format(obj.relativeSpeedKmh)
-                val ttcText = if (obj.timeToCollision < 100) "TTC: %.1fs".format(obj.timeToCollision) else ""
-                
+
+                // Info Text: "Type distance" then speed / TTC, clamped on-screen.
+                val lineH = textPaint.textSize + 8f
+                var labelY = if (top > lineH) top - 10f else bottom + lineH
                 textPaint.color = if (obj.isDangerous) android.graphics.Color.RED else android.graphics.Color.WHITE
-                
-                drawContext.canvas.nativeCanvas.drawText(distText, left, top - 10, textPaint)
+
+                drawContext.canvas.nativeCanvas.drawText(
+                    "${obj.objectType} %.1fm".format(obj.distanceMeters), left, labelY, textPaint
+                )
+                labelY += lineH
                 if (abs(obj.relativeSpeedKmh) > 1) {
-                    drawContext.canvas.nativeCanvas.drawText(speedText, left, top - 50, textPaint)
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "%.0f km/h".format(obj.relativeSpeedKmh), left, labelY, textPaint
+                    )
+                    labelY += lineH
                 }
-                if (ttcText.isNotEmpty()) {
-                    drawContext.canvas.nativeCanvas.drawText(ttcText, left, top - 90, textPaint)
+                if (obj.timeToCollision < 100) {
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "TTC %.1fs".format(obj.timeToCollision), left, labelY, textPaint
+                    )
+                    labelY += lineH
                 }
                 if (obj.isDangerous) {
-                     drawContext.canvas.nativeCanvas.drawText("WARNING", left, top - 130, textPaint)
+                    drawContext.canvas.nativeCanvas.drawText("WARNING", left, labelY, textPaint)
                 }
             }
         }
         
         Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+             val objectCount = adasFrame?.objects?.size ?: 0
              Text(
-                 text = "ADAS Active (Beta)", 
-                 color = Color.Cyan, 
+                 text = "ADAS Active (Beta)  •  objects: $objectCount",
+                 color = if (objectCount > 0) Color.Yellow else Color.Cyan,
                  modifier = Modifier.align(Alignment.TopEnd).background(Color.Black.copy(alpha=0.5f)).padding(8.dp)
              )
         }

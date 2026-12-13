@@ -204,7 +204,7 @@ fun SettingsScreenContent(
             Text("General Configuration", color = TextPrimary, style = MaterialTheme.typography.titleMedium)
             SettingsTextField(label = "Car Mass (kg)", value = mass, onValueChange = { mass = it; onSave(getParams()) })
             SettingsTextField(label = "Driver Weight (kg)", value = driverWeight, onValueChange = { driverWeight = it; onSave(getParams()) })
-            SettingsTextField(label = "Weight Dist. Front (%)", value = weightDist, onValueChange = { weightDist = it; onSave(getParams()) })
+            SettingsTextField(label = "Weight Dist. Front (0-1)", value = weightDist, onValueChange = { weightDist = it; onSave(getParams()) })
             SettingsTextField(label = "Frontal Area (m^2)", value = frontalArea, onValueChange = { frontalArea = it; onSave(getParams()) })
             SettingsTextField(label = "CG Height (m)", value = cgHeight, onValueChange = { cgHeight = it; onSave(getParams()) })
             SettingsTextField(label = "Wheelbase (m)", value = wheelbase, onValueChange = { wheelbase = it; onSave(getParams()) })
@@ -278,7 +278,7 @@ fun SettingsScreenContent(
             SettingsTextField(label = "Rolling Resist Speed Factor", value = rollSpeedFactor, onValueChange = { rollSpeedFactor = it; onSave(getParams()) })
             SettingsTextField(label = "Wheel Radius (m)", value = wheelRadius, onValueChange = { wheelRadius = it; onSave(getParams()) })
             SettingsTextField(label = "Max Speed (km/h)", value = maxSpeed, onValueChange = { maxSpeed = it; onSave(getParams()) })
-            SettingsTextField(label = "Brake Bias Front (%)", value = brakeBias, onValueChange = { brakeBias = it; onSave(getParams()) })
+            SettingsTextField(label = "Brake Bias Front (0-1)", value = brakeBias, onValueChange = { brakeBias = it; onSave(getParams()) })
 
             Spacer(modifier = Modifier.height(16.dp))
             
@@ -303,8 +303,8 @@ fun SettingsScreenContent(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("Fuel & Efficiency", color = TextSecondary, style = MaterialTheme.typography.labelMedium)
                 SettingsTextField(label = "Fuel Price (€/L)", value = fuelPrice, onValueChange = { fuelPrice = it; onSave(getParams()) })
-                SettingsTextField(label = "Drivetrain Efficiency (%)", value = drivetrainEff, onValueChange = { drivetrainEff = it; onSave(getParams()) })
-                SettingsTextField(label = "Engine Thermal Efficiency (%)", value = engineEff, onValueChange = { engineEff = it; onSave(getParams()) })
+                SettingsTextField(label = "Drivetrain Efficiency (0-1)", value = drivetrainEff, onValueChange = { drivetrainEff = it; onSave(getParams()) })
+                SettingsTextField(label = "Engine Thermal Efficiency (0-1)", value = engineEff, onValueChange = { engineEff = it; onSave(getParams()) })
                 SettingsTextField(label = "Fuel Calorific Value (MJ/L)", value = fuelCalorific, onValueChange = { fuelCalorific = it; onSave(getParams()) })
                 SettingsTextField(label = "Accessories Load (Watts)", value = accLoad, onValueChange = { accLoad = it; onSave(getParams()) })
             }

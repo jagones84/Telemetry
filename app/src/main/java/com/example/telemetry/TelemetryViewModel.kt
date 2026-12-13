@@ -85,10 +85,18 @@ class TelemetryViewModel(
         val locationFlow = sensorSystem.getLocationData()
             .onStart { emit(null) }
 
-        viewModelScope.launch {
-            combine(sensorFlow, locationFlow, _uiState) { sensorData, location, currentState ->
-                Triple(sensorData, location, currentState)
-            }.collect { (sensorData, location, currentState) ->
+        // The sensor/physics pipeline is CPU-heavy (physics + limit polygon). It is pure number
+        // crunching with no UI access, so it runs off the main thread; only StateFlow updates cross
+        // back, and _uiState is thread-safe.
+        viewModelScope.launch(Dispatchers.Default) {
+            // NOTE: _uiState is intentionally NOT a combine source. Including it while also
+            // mutating it inside the collector created a self-feeding emission loop that
+            // recomputed the physics engine continuously on the main thread. The latest state
+            // is read via _uiState.value instead, so emissions are driven only by sensors/GPS.
+            combine(sensorFlow, locationFlow) { sensorData, location ->
+                sensorData to location
+            }.collect { (sensorData, location) ->
+                val currentState = _uiState.value
 
                 val currentTime = System.nanoTime()
                 

@@ -12,7 +12,7 @@ android {
 
     defaultConfig {
         applicationId = "com.example.telemetry"
-        minSdk = 24
+        minSdk = 28
         targetSdk = 36
         versionCode = 1
 
@@ -63,8 +63,8 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.1")
     implementation("androidx.camera:camera-view:1.4.1")
     
-    // ML Kit Object Detection
-    implementation("com.google.mlkit:object-detection:17.0.2")
+    // MediaPipe Tasks Vision - state-of-the-art on-device ObjectDetector (COCO 80 classes, Apache-2.0)
+    implementation("com.google.mediapipe:tasks-vision:1.3.0")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

@@ -36,8 +36,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val sensorSystem = SensorSystem(this)
-        val carParamsRepository = CarParametersRepository(this)
+        val sensorSystem = SensorSystem(applicationContext)
+        val carParamsRepository = CarParametersRepository(applicationContext)
         val viewModelFactory = TelemetryViewModelFactory(applicationContext, sensorSystem, carParamsRepository)
         val viewModel = ViewModelProvider(this, viewModelFactory)[TelemetryViewModel::class.java]
 

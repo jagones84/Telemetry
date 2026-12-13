@@ -3,29 +3,32 @@ Copyright © 2024 Giovanni Mauceri. All Rights Reserved. Unauthorized copying, m
 */
 package com.example.telemetry.adas
 
-import android.graphics.Rect
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.util.Log
 import android.util.SizeF
-import androidx.annotation.OptIn
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.ObjectDetection
-import com.google.mlkit.vision.objects.ObjectDetector
-import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.sqrt
 
 data class AdasObject(
-    val id: Int?, 
-    val boundingBox: Rect,
+    val id: Int?,
+    val boundingBox: RectF,
     val distanceMeters: Float,
     val relativeSpeedKmh: Float, // Positive = Closing in (Distance decreasing)
-    val objectType: String, 
+    val objectType: String,
     val isDangerous: Boolean,
     val timeToCollision: Float, // Seconds
     val confidence: Float
@@ -44,45 +47,36 @@ class ObjectTracker(val id: Int) {
     // Sliding Window for regression (time, distance)
     private val history = ArrayDeque<Pair<Long, Float>>()
     private val WINDOW_SIZE_MS = 600L // 0.6 second window
-    
+
     var filteredDistance: Float = -1f
     var filteredSpeedMs: Float = 0f
     var lastTimestamp: Long = 0L
     var framesTracked = 0
-    
+
     // Low pass filter for distance display (smoothing only)
     private val alphaDist = 0.2f
 
     fun update(measuredDist: Float, timestamp: Long): Pair<Float, Float> {
-        // 1. Update History
         history.add(Pair(timestamp, measuredDist))
-        
-        // Remove old points
+
         while (history.isNotEmpty() && (timestamp - history.first().first) > WINDOW_SIZE_MS) {
             history.removeFirst()
         }
-        
-        // 2. Filter Distance (Exponential Moving Average for Display)
+
         if (filteredDistance < 0) {
             filteredDistance = measuredDist
         } else {
             filteredDistance = filteredDistance + alphaDist * (measuredDist - filteredDistance)
         }
-        
-        // 3. Calculate Speed using Linear Regression (Least Squares)
-        // Model: Distance = Speed * Time + Intercept
-        // Slope = -Speed (since we define +Speed as closing/decreasing distance)
-        
+
+        // Least-squares slope of distance vs time -> closing speed.
         if (history.size >= 3) {
             val n = history.size.toFloat()
             var sumT = 0.0
             var sumD = 0.0
             var sumTD = 0.0
             var sumT2 = 0.0
-            
-            // Normalize time
             val t0 = history.first().first
-            
             for ((t, d) in history) {
                 val tn = (t - t0) / 1000.0 // seconds
                 sumT += tn
@@ -90,15 +84,10 @@ class ObjectTracker(val id: Int) {
                 sumTD += tn * d
                 sumT2 += tn * tn
             }
-            
             val denominator = n * sumT2 - sumT * sumT
             if (denominator > 0.0001) {
                 val slope = (n * sumTD - sumT * sumD) / denominator
-                // Slope is m/s. Negative slope = Distance decreasing.
                 val rawSpeedMs = -slope.toFloat()
-                
-                // 4. Thresholding / clamping
-                // If speed is very low (< 3.0 km/h), assume 0 (Stationary) to prevent noise
                 filteredSpeedMs = if (abs(rawSpeedMs) < 0.8f) 0f else rawSpeedMs
             }
         } else {
@@ -107,188 +96,282 @@ class ObjectTracker(val id: Int) {
 
         lastTimestamp = timestamp
         framesTracked++
-        
         return Pair(filteredDistance, filteredSpeedMs)
     }
 }
 
+/**
+ * Greedy IoU multi-object tracker.
+ *
+ * MediaPipe's ObjectDetector is a plain detector and provides no persistent tracking ids, so identity
+ * has to be reconstructed frame-to-frame to keep the relative-speed / TTC estimate.
+ */
+private class IouTracker {
+    private data class Track(var id: Int, var box: RectF, var lastSeen: Long)
+
+    private val tracks = mutableListOf<Track>()
+    private var nextId = 1
+
+    fun update(boxes: List<RectF>, timestamp: Long): IntArray {
+        val ids = IntArray(boxes.size) { -1 }
+        val used = BooleanArray(tracks.size)
+
+        for (i in boxes.indices) {
+            var bestIndex = -1
+            var bestIou = IOU_THRESHOLD
+            for (j in tracks.indices) {
+                if (used[j]) continue
+                val iou = iou(boxes[i], tracks[j].box)
+                if (iou > bestIou) {
+                    bestIou = iou
+                    bestIndex = j
+                }
+            }
+            if (bestIndex >= 0) {
+                used[bestIndex] = true
+                tracks[bestIndex].box = boxes[i]
+                tracks[bestIndex].lastSeen = timestamp
+                ids[i] = tracks[bestIndex].id
+            } else {
+                val track = Track(nextId++, boxes[i], timestamp)
+                tracks.add(track)
+                ids[i] = track.id
+            }
+        }
+
+        tracks.removeAll { timestamp - it.lastSeen > MAX_AGE_MS }
+        return ids
+    }
+
+    private fun iou(a: RectF, b: RectF): Float {
+        val interX = max(0f, minOf(a.right, b.right) - maxOf(a.left, b.left))
+        val interY = max(0f, minOf(a.bottom, b.bottom) - maxOf(a.top, b.top))
+        val inter = interX * interY
+        val union = a.width() * a.height() + b.width() * b.height() - inter
+        return if (union > 0f) inter / union else 0f
+    }
+
+    private companion object {
+        const val IOU_THRESHOLD = 0.3f
+        const val MAX_AGE_MS = 1000L
+    }
+}
+
+/**
+ * On-device ADAS analyzer backed by MediaPipe Tasks Vision ObjectDetector with the COCO
+ * EfficientDet-Lite2 model (448x448, 80 COCO classes, Apache-2.0).
+ *
+ * IMPORTANT: this runs the detector in [RunningMode.IMAGE] (synchronous `detect`) rather than
+ * `RunningMode.LIVE_STREAM` (`detectAsync`). The LIVE_STREAM result-callback path aborts the process
+ * on Android (JNI `GetObjectClass` on a null object from MediaPipe's `OutputHandler`; upstream
+ * google-ai-edge/mediapipe#6085 "detect_async causes silent process exit in live stream mode").
+ * IMAGE mode is stateless and has no native callback thread; frame pacing is handled by CameraX's
+ * STRATEGY_KEEP_ONLY_LATEST plus a single-thread executor.
+ */
 class AdasAnalyzer(
-    private val warningDistanceThreshold: Float,
-    private val warningSpeedThreshold: Float,
-    private val maxWorkloadDistance: Float,
-    private val audioEnabled: Boolean,
+    context: Context,
+    @Volatile var maxWorkloadDistance: Float,
+    @Volatile var audioEnabled: Boolean,
+    scoreThreshold: Float = 0.3f,
+    maxResults: Int = 15,
     private val onResults: (AdasFrame) -> Unit
 ) : ImageAnalysis.Analyzer {
 
-    private val options = ObjectDetectorOptions.Builder()
-        .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-        .enableMultipleObjects()
-        .enableClassification()
-        .build()
+    private companion object {
+        const val TAG = "AdasAnalyzer"
+        const val MODEL_ASSET = "efficientdet_lite2.tflite"
+        const val DEFAULT_FOCAL_LENGTH_MM = 5.0f
+        const val DEFAULT_SENSOR_WIDTH_MM = 6.0f
+        // CPU is the reliable default; GPU is faster on Snapdragon but is not enabled by default to
+        // avoid native-delegate crashes on unknown devices.
+        val DELEGATE = Delegate.CPU
+    }
 
-    private val detector: ObjectDetector = ObjectDetection.getClient(options)
-    
+    private val detector: ObjectDetector
     private val trackers = ConcurrentHashMap<Int, ObjectTracker>()
-    
+    private val iouTracker = IouTracker()
+
     // Camera Intrinsics
     private var focalLengthMm: Float = 0f
     private var sensorSize: SizeF? = null
-    
-    private val DEFAULT_FOCAL_LENGTH_MM = 5.0f 
-    private val DEFAULT_SENSOR_WIDTH_MM = 6.0f 
 
     private val toneGenerator = ToneGenerator(AudioManager.STREAM_ALARM, 100)
     private var lastAlertTime = 0L
+    private var lastLogTime = 0L
+
+    init {
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath(MODEL_ASSET)
+            .setDelegate(DELEGATE)
+            .build()
+        val options = ObjectDetector.ObjectDetectorOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.IMAGE)
+            .setScoreThreshold(scoreThreshold)
+            .setMaxResults(maxResults)
+            .build()
+        detector = ObjectDetector.createFromOptions(context, options)
+    }
 
     fun setCameraIntrinsics(fLength: Float, size: SizeF) {
         focalLengthMm = fLength
         sensorSize = size
     }
 
-    @OptIn(ExperimentalGetImage::class)
+    /** Releases the MediaPipe detector and the tone generator. Call when the analyzer is no longer used. */
+    fun release() {
+        try { detector.close() } catch (_: Exception) {}
+        try { toneGenerator.release() } catch (_: Exception) {}
+    }
+
     override fun analyze(imageProxy: ImageProxy) {
-        val mediaImage = imageProxy.image
-        if (mediaImage != null) {
+        try {
             val rotation = imageProxy.imageInfo.rotationDegrees
-            val image = InputImage.fromMediaImage(mediaImage, rotation)
-            val timestamp = System.currentTimeMillis()
-            
-            val fMm = if (focalLengthMm > 0) focalLengthMm else DEFAULT_FOCAL_LENGTH_MM
-            val sWidthMm = if (sensorSize != null) sensorSize!!.width else DEFAULT_SENSOR_WIDTH_MM
-            val sHeightMm = if (sensorSize != null) sensorSize!!.height else (sWidthMm * 0.75f)
-
-            val sensorDimensionForWidth = if (rotation == 0 || rotation == 180) sWidthMm else sHeightMm
-            
-            val fPixels = if (sensorDimensionForWidth > 0) {
-                (fMm / sensorDimensionForWidth) * image.width
+            val source = imageProxy.toBitmap()
+            val bitmap = if (rotation != 0) {
+                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
             } else {
-                image.width.toFloat()
+                source
             }
-
-            detector.process(image)
-                .addOnSuccessListener { detectedObjects ->
-                    val currentIds = mutableSetOf<Int>()
-                    
-                    val adasObjects = detectedObjects.mapNotNull { obj ->
-                        val box = obj.boundingBox
-                        val id = obj.trackingId
-                        val label = obj.labels.firstOrNull()?.text ?: "Unknown"
-                        val confidence = obj.labels.firstOrNull()?.confidence ?: 0f
-
-                        if (label in listOf("Home good", "Fashion good", "Food", "Plant", "Document", "Place")) {
-                            return@mapNotNull null
-                        }
-                        
-                        val aspectRatio = if (box.height() > 0) box.width().toFloat() / box.height() else 1.0f
-                        
-                        val (estimatedRealWidth, type) = when {
-                            label == "Person" -> Pair(0.5f, "Person")
-                            aspectRatio > 2.5f -> Pair(4.5f, "Bus/Truck")
-                            aspectRatio > 1.0f -> Pair(1.8f, "Car")
-                            aspectRatio < 0.6f -> Pair(0.5f, "Person")
-                            else -> Pair(1.0f, "Object")
-                        }
-
-                        val objectWidthPx = box.width().toFloat().coerceAtLeast(1f)
-                        val rawDistance = (estimatedRealWidth * fPixels) / objectWidthPx
-                        
-                        if (rawDistance > maxWorkloadDistance) return@mapNotNull null
-
-                        // Tracking & Smoothing
-                        var distance = rawDistance
-                        var speedKmh = 0f
-                        
-                        if (id != null) {
-                            currentIds.add(id)
-                            val tracker = trackers.getOrPut(id) { ObjectTracker(id) }
-                            val (smoothDist, smoothSpeedMs) = tracker.update(rawDistance, timestamp)
-                            
-                            // Only use smoothed values if tracked for a few frames to settle filter
-                            if (tracker.framesTracked > 5) { 
-                                distance = smoothDist
-                                speedKmh = smoothSpeedMs * 3.6f
-                            }
-                        }
-
-                        // Danger Logic
-                        // Fixed Objects (Speed ~ 0) should be GREEN unless VERY CLOSE (Panic)
-                        val isStationary = abs(speedKmh) < 3.0f
-
-                        // 1. Forward Collision Warning (Dynamic)
-                        val closingSpeedMs = max(0f, speedKmh / 3.6f)
-                        val requiredSafeDist = if (closingSpeedMs > 1.0f) {
-                             // Only calculate safe distance if actually closing in
-                             val reactionDist = closingSpeedMs * 1.5f
-                             val brakingDist = (closingSpeedMs * closingSpeedMs) / (2 * 6f) // 0.6g braking
-                             reactionDist + brakingDist
-                        } else {
-                            0f
-                        }
-                        
-                        // Strict Collision Logic: Must be closing in fast enough AND within calculated safe distance
-                        val isCollision = (!isStationary && distance < requiredSafeDist)
-
-                        // 2. Panic / Bumper-to-Bumper
-                        // Only warn if SUPER close (< 1.5m) regardless of speed
-                        // 1.5m is approx half a car length/motorcycle length.
-                        val isPanic = distance < 1.5f 
-
-                        // 3. Tailgating (Stopped traffic)
-                        // Only warn if stopped very close (< 3.0m). 
-                        // CRITICAL FIX: Only apply tailgating warning to VEHICLES. 
-                        // Generic "Objects" (furniture, boxes) should not trigger tailgating logic indoors.
-                        val isTailgating = if (type == "Car" || type == "Bus/Truck") {
-                             isStationary && distance < 3.0f 
-                        } else {
-                             false
-                        }
-                        
-                        // Combine
-                        val isDangerous = isPanic || isCollision || isTailgating
-                        
-                        val ttc = if (speedKmh > 1f) distance / (speedKmh / 3.6f) else Float.POSITIVE_INFINITY
-
-                        AdasObject(
-                            id = id,
-                            boundingBox = box,
-                            distanceMeters = distance,
-                            relativeSpeedKmh = speedKmh,
-                            objectType = type,
-                            isDangerous = isDangerous,
-                            timeToCollision = ttc,
-                            confidence = confidence
-                        )
-                    }
-
-                    // Cleanup
-                    trackers.keys.removeIf { !currentIds.contains(it) && (timestamp - (trackers[it]?.lastTimestamp ?: 0)) > 2000 }
-
-                    // Audio
-                    if (adasObjects.any { it.isDangerous } && audioEnabled) {
-                        val minDist = adasObjects.filter { it.isDangerous }.minOfOrNull { it.distanceMeters } ?: 10f
-                        
-                        // Beep Pattern
-                        val (toneType, duration, interval) = when {
-                            minDist < 1.5f -> Triple(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 150, 200) // Panic
-                            else -> Triple(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 100, 600) // Warning
-                        }
-
-                        if (timestamp - lastAlertTime > interval) {
-                            try {
-                                toneGenerator.startTone(toneType, duration)
-                            } catch (_: Exception) {}
-                            lastAlertTime = timestamp
-                        }
-                    }
-
-                    onResults(AdasFrame(adasObjects, image.width, image.height, rotation, timestamp))
-                    imageProxy.close()
-                }
-                .addOnFailureListener {
-                    imageProxy.close()
-                }
-        } else {
+            val result = detector.detect(BitmapImageBuilder(bitmap).build())
+            handleResult(result, bitmap.width, bitmap.height)
+        } catch (e: Exception) {
+            Log.e(TAG, "analyze failed", e)
+        } finally {
             imageProxy.close()
         }
+    }
+
+    private fun handleResult(result: ObjectDetectorResult, width: Int, height: Int) {
+        val timestamp = System.currentTimeMillis()
+
+        // Focal length in pixels: (f_mm / sensor_width_mm) * image_width_px. analyze() already rotated
+        // the bitmap, so the image width maps to the physical sensor width.
+        val fMm = if (focalLengthMm > 0) focalLengthMm else DEFAULT_FOCAL_LENGTH_MM
+        val sWidthMm = if (sensorSize != null) sensorSize!!.width else DEFAULT_SENSOR_WIDTH_MM
+        val fPixels = if (sWidthMm > 0f) (fMm / sWidthMm) * width else width.toFloat()
+
+        val detections = result.detections()
+
+        val boxes = ArrayList<RectF>(detections.size)
+        val types = ArrayList<String>(detections.size)
+        val realWidths = ArrayList<Float>(detections.size)
+        val confidences = ArrayList<Float>(detections.size)
+
+        for (det in detections) {
+            val category = det.categories().firstOrNull() ?: continue
+            val classInfo = cocoClass(category.categoryName())
+            boxes.add(det.boundingBox())
+            realWidths.add(classInfo.first)
+            types.add(classInfo.second)
+            confidences.add(category.score())
+        }
+
+        val ids = iouTracker.update(boxes, timestamp)
+        val currentIds = HashSet<Int>()
+
+        val adasObjects = ArrayList<AdasObject>(boxes.size)
+        for (i in boxes.indices) {
+            val box = boxes[i]
+            val realWidth = realWidths[i]
+            val type = types[i]
+            val confidence = confidences[i]
+
+            val objectWidthPx = box.width().coerceAtLeast(1f)
+            val rawDistance = (realWidth * fPixels) / objectWidthPx
+            if (rawDistance > maxWorkloadDistance) continue
+
+            val id = ids[i]
+            currentIds.add(id)
+
+            var distance = rawDistance
+            var speedKmh = 0f
+            val tracker = trackers.getOrPut(id) { ObjectTracker(id) }
+            val (smoothDist, smoothSpeedMs) = tracker.update(rawDistance, timestamp)
+            if (tracker.framesTracked > 5) {
+                distance = smoothDist
+                speedKmh = smoothSpeedMs * 3.6f
+            }
+
+            // Danger logic applies only to traffic participants.
+            val isTraffic = type != "Object"
+            val isStationary = abs(speedKmh) < 3.0f
+            val closingSpeedMs = max(0f, speedKmh / 3.6f)
+            val requiredSafeDist = if (isTraffic && closingSpeedMs > 1.0f) {
+                val reactionDist = closingSpeedMs * 1.5f
+                val brakingDist = (closingSpeedMs * closingSpeedMs) / (2 * 6f) // 0.6g braking
+                reactionDist + brakingDist
+            } else {
+                0f
+            }
+            val isCollision = (isTraffic && !isStationary && distance < requiredSafeDist)
+            val isPanic = isTraffic && distance < 1.5f
+            val isTailgating = (type == "Car" || type == "Bus" || type == "Truck") && isStationary && distance < 3.0f
+            val isDangerous = isPanic || isCollision || isTailgating
+            val ttc = if (speedKmh > 1f) distance / (speedKmh / 3.6f) else Float.POSITIVE_INFINITY
+
+            adasObjects.add(
+                AdasObject(
+                    id = id,
+                    boundingBox = box,
+                    distanceMeters = distance,
+                    relativeSpeedKmh = speedKmh,
+                    objectType = type,
+                    isDangerous = isDangerous,
+                    timeToCollision = ttc,
+                    confidence = confidence
+                )
+            )
+        }
+
+        // Cleanup stale trackers
+        trackers.keys.removeIf { !currentIds.contains(it) && (timestamp - (trackers[it]?.lastTimestamp ?: 0)) > 2000 }
+
+        // Audio alert
+        if (adasObjects.any { it.isDangerous } && audioEnabled) {
+            val minDist = adasObjects.filter { it.isDangerous }.minOfOrNull { it.distanceMeters } ?: 10f
+            val (toneType, duration, interval) = when {
+                minDist < 1.5f -> Triple(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 150, 200) // Panic
+                else -> Triple(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 100, 600) // Warning
+            }
+            if (timestamp - lastAlertTime > interval) {
+                try { toneGenerator.startTone(toneType, duration) } catch (_: Exception) {}
+                lastAlertTime = timestamp
+            }
+        }
+
+        // Throttled diagnostic: raw COCO classes + final ADAS object count + frame size.
+        if (detections.isNotEmpty() && timestamp - lastLogTime > 1000L) {
+            lastLogTime = timestamp
+            val rawStr = detections.joinToString { d ->
+                val c = d.categories().firstOrNull()
+                "${c?.categoryName()}=${"%.2f".format(c?.score() ?: 0f)}"
+            }
+            Log.d(TAG, "frame=${width}x$height raw=[$rawStr] objects=${adasObjects.size}")
+        }
+
+        onResults(AdasFrame(adasObjects, width, height, 0, timestamp))
+    }
+
+    /**
+     * Maps a COCO label to (real-world object width in meters, coarse ADAS class).
+     * Traffic participants get a specific class and a realistic width; any other COCO object is kept
+     * as "Object" so the detector output is visible rather than silently dropped.
+     */
+    private fun cocoClass(label: String): Pair<Float, String> = when (label.lowercase()) {
+        "person" -> 0.5f to "Person"
+        "bicycle" -> 0.6f to "Bicycle"
+        "motorcycle" -> 0.8f to "Motorcycle"
+        "car" -> 1.8f to "Car"
+        "bus" -> 2.5f to "Bus"
+        "truck" -> 2.5f to "Truck"
+        "train" -> 3.0f to "Train"
+        "traffic light" -> 0.3f to "Sign"
+        "stop sign" -> 0.7f to "Sign"
+        "fire hydrant" -> 0.3f to "Sign"
+        "parking meter" -> 0.3f to "Sign"
+        "bench" -> 1.5f to "Object"
+        else -> 1.0f to "Object"
     }
 }

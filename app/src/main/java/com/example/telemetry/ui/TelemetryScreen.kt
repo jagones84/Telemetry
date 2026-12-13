@@ -8,7 +8,10 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.graphics.Paint
+import android.hardware.display.DisplayManager
 import android.media.RingtoneManager
+import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
@@ -133,9 +136,8 @@ fun TelemetryScreen(viewModel: TelemetryViewModel) {
         viewModel.calibrateSensors(setPitchOffset = true)
     }
 
-    val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    @Suppress("DEPRECATION")
-    val rotation = windowManager.defaultDisplay.rotation
+    val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    val rotation = displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
 
     // Recalibrate vectors on rotation change
     LaunchedEffect(rotation) {
@@ -1358,7 +1360,7 @@ fun TrajectoryView(
         if (trajectory.isEmpty()) Rect(0f, 0f, 0f, 0f) else {
             val minX = trajectory.minOf { it.x }; val maxX = trajectory.maxOf { it.x }
             val minY = trajectory.minOf { it.y }; val maxY = trajectory.maxOf { it.y }
-            val width = max(maxX - minY, 10f); val height = max(maxY - minY, 10f)
+            val width = max(maxX - minX, 10f); val height = max(maxY - minY, 10f)
             Rect(minX, minY, minX + width, minY + height)
         }
     }

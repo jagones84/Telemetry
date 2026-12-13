@@ -192,7 +192,7 @@ class LowPassFilter {
             isOrientationInitialized = true
             return input
         }
-        if (dt <= 0) return lastOrientationValue
+        if (dt <= 0) return lastOrientationValue.clone()
         val alpha = dt / (rc + dt)
         
         // Handle Yaw wrap-around for filtering

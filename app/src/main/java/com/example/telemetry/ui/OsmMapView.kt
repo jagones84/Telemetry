@@ -80,6 +80,8 @@ fun OsmMapView(
     
     val currentTrajectory by rememberUpdatedState(trajectory)
     val currentIsGripMapMode by rememberUpdatedState(isGripMapMode)
+    val trajectoryMaxSpeed = remember(trajectory.size) { maxOf(10f, trajectory.maxOfOrNull { it.speed } ?: 10f) }
+    val currentMaxSpeed by rememberUpdatedState(trajectoryMaxSpeed)
     
     var currentBoundingBox by remember { mutableStateOf<BoundingBox?>(null) }
     var currentCenter by remember { mutableStateOf<GeoPoint?>(initialCenter) }
@@ -279,7 +281,7 @@ fun OsmMapView(
                             android.graphics.Color.rgb(255, g, 0)
                         }
                     } else {
-                        val maxSpeed = 50f 
+                        val maxSpeed = currentMaxSpeed 
                         val ratio = (tp.speed / maxSpeed).coerceIn(0f, 1f)
                         if (ratio < 0.5f) {
                             val g = (255 * (ratio / 0.5f)).toInt()
